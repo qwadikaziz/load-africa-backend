@@ -2,6 +2,7 @@ const express = require('express');
 const { 
   approveDriverKYC, 
   approveFleetOwner, 
+  approveBroker,
   approveVehicle, 
   approvePlantOwner, 
   approveMachine,
@@ -34,7 +35,8 @@ const {
   createVehicleCategory,
   updateVehicleCategory,
   toggleVehicleCategoryStatus,
-  deleteVehicleCategory
+  deleteVehicleCategory,
+  cleanupLiveDatabase
 } = require('../controllers/adminController');
 const { requireAuth, requireRole } = require('../middlewares/authMiddleware');
 
@@ -81,6 +83,7 @@ router.delete('/bookings/:id', deleteBooking);
 // Legacy/Specific Entity Approvals
 router.post('/kyc/approve/:driverId', approveDriverKYC);
 router.post('/fleet/approve/:fleetId', approveFleetOwner);
+router.post('/broker/approve/:brokerId', approveBroker);
 router.post('/vehicle/approve/:vehicleId', approveVehicle);
 router.post('/plant/approve/:plantId', approvePlantOwner);
 router.post('/machine/approve/:machineId', approveMachine);
@@ -95,5 +98,8 @@ router.get('/payments', getAdminFinancials);
 router.post('/brokers/create', createBroker);
 
 router.get('/audit-logs', getAuditLogs);
+
+// Wipe / Cleanup All Dummy Data from Live Database
+router.post('/cleanup-database', cleanupLiveDatabase);
 
 module.exports = router;

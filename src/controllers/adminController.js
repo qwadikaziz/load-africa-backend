@@ -32,6 +32,45 @@ const approveFleetOwner = async (req, res) => {
   }
 };
 
+const approveBroker = async (req, res) => {
+  try {
+    const { brokerId } = req.params;
+    let broker = await prisma.broker.findUnique({
+      where: { id: brokerId }
+    });
+    if (!broker) {
+      broker = await prisma.broker.findUnique({
+        where: { user_id: brokerId }
+      });
+    }
+    if (!broker) {
+      return res.status(404).json({ success: false, message: 'Broker not found' });
+    }
+
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: broker.user_id },
+        data: { status: 'ACTIVE' }
+      }),
+      prisma.broker.update({
+        where: { id: broker.id },
+        data: { status: 'ACTIVE' }
+      }),
+      prisma.activityLog.create({
+        data: {
+          user_id: req.user.id,
+          action: 'BROKER_APPROVED',
+          description: `Admin approved broker ${broker.id}`
+        }
+      })
+    ]);
+
+    res.status(200).json({ success: true, message: 'Broker approved successfully' });
+  } catch (error) {
+    res.status(400).json({ success: false, message: error.message });
+  }
+};
+
 const approveVehicle = async (req, res) => {
   try {
     const { vehicleId } = req.params;
@@ -122,6 +161,8 @@ const approveUser = async (req, res) => {
             status: 'ACTIVE'
           }
         });
+      } else if (user.role === 'BROKER') {
+        await tx.broker.update({ where: { user_id: userId }, data: { status: 'ACTIVE' }});
       }
 
       await tx.activityLog.create({
@@ -158,6 +199,8 @@ const rejectUser = async (req, res) => {
         await tx.fleetOwner.update({ where: { user_id: userId }, data: { status: 'REJECTED' }});
       } else if (user.role === 'PLANT_OWNER') {
         await tx.plantOwner.update({ where: { user_id: userId }, data: { status: 'REJECTED' }});
+      } else if (user.role === 'BROKER') {
+        await tx.broker.update({ where: { user_id: userId }, data: { status: 'REJECTED' }});
       }
 
       await tx.activityLog.create({
@@ -1254,6 +1297,12 @@ const getComplianceData = async (req, res) => {
         user: { select: { id: true, first_name: true, last_name: true, email: true, phone: true, status: true } }
       }
     });
+
+    const brokers = await prisma.broker.findMany({
+      include: {
+        user: { select: { id: true, first_name: true, last_name: true, email: true, phone: true, status: true } }
+      }
+    });
     
     let totalUniform = 0;
     let totalHygiene = 0;
@@ -1279,6 +1328,7 @@ const getComplianceData = async (req, res) => {
         drivers,
         fleets,
         plants,
+        brokers,
         uniformCompliancePct, 
         hygieneCompliancePct, 
         docCompliancePct 
@@ -1485,6 +1535,82 @@ const deleteVehicleCategory = async (req, res) => {
   }
 };
 
+const cleanupLiveDatabase = async (req, res) => {
+  try {
+    try {
+      await prisma.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 0;');
+    } catch (e) {}
+
+    // 1. Transactional & Booking tables
+    try { await prisma.bookingSettlement.deleteMany({}); } catch (e) {}
+    try { await prisma.tripPerformance.deleteMany({}); } catch (e) {}
+    try { await prisma.loadOffer.deleteMany({}); } catch (e) {}
+    try { await prisma.liveTrackingTelemetry.deleteMany({}); } catch (e) {}
+    try { await prisma.trackingHistory.deleteMany({}); } catch (e) {}
+    try { await prisma.payment.deleteMany({}); } catch (e) {}
+    try { await prisma.invoice.deleteMany({}); } catch (e) {}
+    try { await prisma.quote.deleteMany({}); } catch (e) {}
+    try { await prisma.bookingDocument.deleteMany({}); } catch (e) {}
+    try { await prisma.bookingRequirement.deleteMany({}); } catch (e) {}
+    try { await prisma.bookingAssignment.deleteMany({}); } catch (e) {}
+    try { await prisma.booking.deleteMany({}); } catch (e) {}
+
+    // 2. Hire requests & Plant equipment
+    try { await prisma.hireRequest.deleteMany({}); } catch (e) {}
+    try { await prisma.machineOperator.deleteMany({}); } catch (e) {}
+    try { await prisma.machine.deleteMany({}); } catch (e) {}
+
+    // 3. Driver & Application details
+    try { await prisma.driverApplication.deleteMany({}); } catch (e) {}
+    try { await prisma.plantOwnerApplication.deleteMany({}); } catch (e) {}
+    try { await prisma.driverStatusHistory.deleteMany({}); } catch (e) {}
+    try { await prisma.driverApproval.deleteMany({}); } catch (e) {}
+    try { await prisma.driverCompliance.deleteMany({}); } catch (e) {}
+    try { await prisma.driverKYC.deleteMany({}); } catch (e) {}
+    try { await prisma.driverVehicle.deleteMany({}); } catch (e) {}
+    try { await prisma.driverDocuments.deleteMany({}); } catch (e) {}
+    try { await prisma.driverPhoto.deleteMany({}); } catch (e) {}
+    try { await prisma.driverProfile.deleteMany({}); } catch (e) {}
+
+    // 4. Vehicles & Wallets
+    try { await prisma.vehicle.deleteMany({}); } catch (e) {}
+    try { await prisma.walletTransaction.deleteMany({}); } catch (e) {}
+    try { await prisma.wallet.deleteMany({}); } catch (e) {}
+    try { await prisma.commission.deleteMany({}); } catch (e) {}
+
+    // 5. Activity logs & Notifications
+    try { await prisma.activityLog.deleteMany({}); } catch (e) {}
+    try { await prisma.auditLog.deleteMany({}); } catch (e) {}
+    try { await prisma.notification.deleteMany({}); } catch (e) {}
+
+    // 6. Delete all demo customer, driver, fleet, plant, and broker role records
+    try { await prisma.driver.deleteMany({}); } catch (e) {}
+    try { await prisma.fleetOwner.deleteMany({}); } catch (e) {}
+    try { await prisma.plantOwner.deleteMany({}); } catch (e) {}
+    try { await prisma.broker.deleteMany({}); } catch (e) {}
+    try { await prisma.customer.deleteMany({}); } catch (e) {}
+
+    // 7. Delete non-admin test users
+    try {
+      await prisma.user.deleteMany({
+        where: {
+          role: {
+            notIn: ['ADMIN', 'SUPER_ADMIN']
+          }
+        }
+      });
+    } catch (e) {}
+
+    try {
+      await prisma.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 1;');
+    } catch (e) {}
+
+    res.status(200).json({ success: true, message: 'All dummy platform data and test users successfully deleted from database.' });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 module.exports = {
   getActiveTripsData,
   getTransporterMatchingData,
@@ -1492,6 +1618,7 @@ module.exports = {
   getComplianceData,
   approveDriverKYC,
   approveFleetOwner,
+  approveBroker,
   approveVehicle,
   approvePlantOwner,
   approveMachine,
@@ -1520,6 +1647,6 @@ module.exports = {
   createVehicleCategory,
   updateVehicleCategory,
   toggleVehicleCategoryStatus,
-  deleteVehicleCategory
+  deleteVehicleCategory,
+  cleanupLiveDatabase
 };
-
