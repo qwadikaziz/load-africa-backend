@@ -25,7 +25,7 @@ const paystackService = {
         amount: Math.round(Number(amount) * 100), // Convert to smallest currency unit (kobo/cents)
         currency: PAYSTACK_CURRENCY.toUpperCase(),
         reference,
-        callback_url: callbackUrl || process.env.PAYSTACK_CALLBACK_URL || 'http://localhost:5173/customer/booking-history',
+        callback_url: callbackUrl || process.env.PAYSTACK_CALLBACK_URL || 'http://localhost:5173/customer/active-deliveries',
         metadata
       };
 

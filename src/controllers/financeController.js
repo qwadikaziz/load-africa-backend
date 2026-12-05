@@ -600,13 +600,24 @@ const initializePaystackPayment = async (req, res) => {
     // Auto-create invoice if missing or zero
     if (!invoice || Number(invoice.total_amount || 0) <= 0) {
       const quote = booking.quotes?.[0];
-      const calcTotal = quote ? (Number(quote.grand_total || 0) || (Number(quote.distance_cost || 0) + Number(quote.platform_fee || 0) + Number(quote.tax || 0) + Number(quote.surcharge || 0))) : 100.10;
-      const finalAmount = calcTotal > 0 ? calcTotal : 100.10;
+      const fallbackSum = quote
+        ? Number(quote.distance_cost || quote.vehicle_rate || 0) +
+          Number(quote.fuel_charges || 0) +
+          Number(quote.hazard_charge || 0) +
+          Number(quote.weight_charges || 0) +
+          Number(quote.insurance_charges || 0) +
+          Number(quote.platform_fee || 0) +
+          Number(quote.tax || 0)
+        : 100.10;
+      const calcTotal = quote ? (Number(quote.grand_total || 0) || fallbackSum) : 100.10;
+      const finalAmount = calcTotal > 0 ? Number(calcTotal.toFixed(2)) : 100.10;
 
       const invoiceNo = `INV-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
       const customerId = booking.customer_id || (booking.customer ? booking.customer.id : req.user?.customer?.id);
-      const subAmt = Number((finalAmount / 1.15).toFixed(2));
-      const taxAmt = Number((finalAmount - subAmt).toFixed(2));
+      const taxAmt = quote && quote.tax !== undefined && quote.tax !== null
+        ? Number(Number(quote.tax).toFixed(2))
+        : Number((finalAmount - finalAmount / 1.15).toFixed(2));
+      const subAmt = Number((finalAmount - taxAmt).toFixed(2));
 
       if (invoice) {
         invoice = await prisma.invoice.update({
@@ -898,13 +909,24 @@ const createRazorpayOrder = async (req, res) => {
     // Auto-create invoice if missing or zero
     if (!invoice || Number(invoice.total_amount || 0) <= 0) {
       const quote = booking.quotes?.[0];
-      const calcTotal = quote ? (Number(quote.grand_total || 0) || (Number(quote.distance_cost || 0) + Number(quote.platform_fee || 0) + Number(quote.tax || 0) + Number(quote.surcharge || 0))) : 98.80;
-      const finalAmount = calcTotal > 0 ? calcTotal : 98.80;
+      const fallbackSum = quote
+        ? Number(quote.distance_cost || quote.vehicle_rate || 0) +
+          Number(quote.fuel_charges || 0) +
+          Number(quote.hazard_charge || 0) +
+          Number(quote.weight_charges || 0) +
+          Number(quote.insurance_charges || 0) +
+          Number(quote.platform_fee || 0) +
+          Number(quote.tax || 0)
+        : 98.80;
+      const calcTotal = quote ? (Number(quote.grand_total || 0) || fallbackSum) : 98.80;
+      const finalAmount = calcTotal > 0 ? Number(calcTotal.toFixed(2)) : 98.80;
 
       const invoiceNo = `INV-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
       const customerId = booking.customer_id || (booking.customer ? booking.customer.id : req.user?.customer?.id);
-      const subAmt = Number((finalAmount / 1.15).toFixed(2));
-      const taxAmt = Number((finalAmount - subAmt).toFixed(2));
+      const taxAmt = quote && quote.tax !== undefined && quote.tax !== null
+        ? Number(Number(quote.tax).toFixed(2))
+        : Number((finalAmount - finalAmount / 1.15).toFixed(2));
+      const subAmt = Number((finalAmount - taxAmt).toFixed(2));
 
       if (invoice) {
         invoice = await prisma.invoice.update({

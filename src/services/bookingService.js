@@ -85,21 +85,41 @@ const createBooking = async (req, res, next) => {
     const dynamicConfig = await getDynamicPricingConfig();
 
     const reqVeh = requested_vehicle || 'Medium Duty';
-    let perKm = dynamicConfig.RATE_MEDIUM_DUTY || 18.0;
+    let perKm = dynamicConfig.RATE_MEDIUM_DUTY ?? 18.0;
     let internalCapacityTons = 5.0;
 
-    if (reqVeh.includes('Light') || reqVeh.includes('Bakkie') || reqVeh.includes('Motorbike') || reqVeh.includes('1-3')) {
-      perKm = dynamicConfig.RATE_LIGHT_DUTY || 12.0;
+    if (reqVeh.includes('Light') || reqVeh.includes('Bakkie') || reqVeh.includes('Motorbike') || reqVeh.includes('Bike') || reqVeh.includes('1-3')) {
+      perKm = dynamicConfig.RATE_LIGHT_DUTY ?? 12.0;
       internalCapacityTons = 2.0;
     } else if (reqVeh.includes('Heavy') || reqVeh.includes('Tipper') || reqVeh.includes('Flatbed') || reqVeh.includes('14') || reqVeh.includes('34')) {
-      perKm = dynamicConfig.RATE_HEAVY_DUTY || 30.0;
+      perKm = dynamicConfig.RATE_HEAVY_DUTY ?? 30.0;
       internalCapacityTons = 34.0;
     } else if (reqVeh.includes('Refrigerated') || reqVeh.includes('Coldroom')) {
-      perKm = dynamicConfig.RATE_REFRIGERATED || 25.0;
+      perKm = dynamicConfig.RATE_REFRIGERATED ?? 25.0;
       internalCapacityTons = 15.0;
     }
 
-    validWeight = weight ? parseFloat(weight) : internalCapacityTons;
+    try {
+      const matchedCategory = await prisma.vehicleCategory.findFirst({
+        where: { name: reqVeh, is_deleted: false }
+      });
+      if (matchedCategory) {
+        if (matchedCategory.base_price_per_km) perKm = Number(matchedCategory.base_price_per_km);
+        if (matchedCategory.capacity_tons) internalCapacityTons = Number(matchedCategory.capacity_tons);
+      }
+    } catch (e) {
+      // Fallback to dynamicConfig rates if vehicleCategory lookup fails
+    }
+
+    const parsedWeight = weight !== undefined && weight !== null ? parseFloat(weight) : NaN;
+    const validWeight = Number.isFinite(parsedWeight) && parsedWeight > 0 ? parsedWeight : internalCapacityTons;
+
+    const ratesConfig = {
+      perKmRate: perKm,
+      fuelPct: dynamicConfig.RATE_FUEL_SURCHARGE_PCT,
+      tollRate: dynamicConfig.RATE_TOLL_PER_100KM,
+      vatPct: dynamicConfig.RATE_VAT_PCT,
+    };
 
     // Check if this is a Plant Hire booking
     const isPlantHire = cargo_category === 'Plant Hire';

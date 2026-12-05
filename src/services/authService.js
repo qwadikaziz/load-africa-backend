@@ -1,6 +1,7 @@
 const bcrypt = require('bcrypt');
 const { prisma } = require('../config/db');
 const { generateToken } = require('../utils/jwt');
+const { geocodeAddress } = require('../utils/geocode');
 
 const registerUser = async (data) => {
   let { email, password, role, firstName, lastName, phone, companyName, vatNumber, numVehicles, fleetTier, operatingAreas, servicesOffered, notes, address, location_lat, location_lng, license, pdp, idDocument, vehicleType, vehicleReg, licenseFront, pdpDoc, vehicleDoc, companyDocuments } = data;
@@ -13,6 +14,17 @@ const registerUser = async (data) => {
   }
 
   const hashedPassword = await bcrypt.hash(password, 10);
+
+  // Auto-geocode Fleet Owner depot address if coordinates were not supplied by frontend
+  let resolvedFleetLat = location_lat ? parseFloat(location_lat) : null;
+  let resolvedFleetLng = location_lng ? parseFloat(location_lng) : null;
+  if (role === 'FLEET_OWNER' && address && (resolvedFleetLat === null || resolvedFleetLng === null)) {
+    const geocoded = await geocodeAddress(address);
+    if (geocoded) {
+      resolvedFleetLat = geocoded.lat;
+      resolvedFleetLng = geocoded.lng;
+    }
+  }
 
   // Prisma Transaction for User + Profile Creation + Wallet
   const result = await prisma.$transaction(async (tx) => {
@@ -76,8 +88,8 @@ const registerUser = async (data) => {
           services_offered: servicesOffered || null,
           notes: notes || null,
           address: address || null,
-          location_lat: location_lat ? parseFloat(location_lat) : null,
-          location_lng: location_lng ? parseFloat(location_lng) : null,
+          location_lat: resolvedFleetLat,
+          location_lng: resolvedFleetLng,
           status: 'PENDING_APPROVAL'
         }
       });
@@ -90,8 +102,8 @@ const registerUser = async (data) => {
           company_name: companyName || '',
           vat_number: vatNumber || null,
           address: address || null,
-          location_lat: location_lat ? parseFloat(location_lat) : null,
-          location_lng: location_lng ? parseFloat(location_lng) : null,
+          location_lat: resolvedFleetLat,
+          location_lng: resolvedFleetLng,
           operating_areas: operatingAreas || null,
           services_offered: servicesOffered || null,
           notes: notes || null,
@@ -275,7 +287,7 @@ const DUMMY_USERS = {
   'sipho.zuma@load-driver.co.za': 'DRIVER',
   'fleet@loadafrica.co.za': 'FLEET_OWNER',
   'plant@loadafrica.co.za': 'PLANT_OWNER',
-  'admin@loadafrica.com': 'ADMIN',
+  'demoadmin@gmail.com': 'ADMIN',
   'lwazi.dlamini@loadafrica-broker.co.za': 'BROKER'
 };
 

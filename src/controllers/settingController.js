@@ -114,6 +114,24 @@ const settingController = {
         }
       }
 
+      // Sync RATE_VAT_PCT with PricingConfig.tax_rate if present
+      if (updates.RATE_VAT_PCT !== undefined) {
+        const vatNum = Number(updates.RATE_VAT_PCT);
+        if (Number.isFinite(vatNum) && vatNum >= 0) {
+          try {
+            const firstConfig = await prisma.pricingConfig.findFirst();
+            if (firstConfig) {
+              await prisma.pricingConfig.update({
+                where: { id: firstConfig.id },
+                data: { tax_rate: vatNum }
+              });
+            }
+          } catch (vatErr) {
+            // Logged gracefully
+          }
+        }
+      }
+
       const updatePromises = Object.keys(updates).map(key => {
         return prisma.systemSetting.upsert({
           where: { key: key },

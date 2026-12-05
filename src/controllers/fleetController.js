@@ -1,6 +1,7 @@
 const { prisma } = require('../config/db');
 const bcrypt = require('bcrypt');
-const { fallbackMatching } = require('../services/matchingService');
+const { fallbackMatching, createInAppNotification, isCapacitySufficient } = require('../services/matchingService');
+const { geocodeAddress } = require('../utils/geocode');
 
 // Helper to get fleet owner ID STRICTLY (Auto-creates missing profile record if needed)
 const getFleetOwnerId = async (req) => {
@@ -575,20 +576,48 @@ const deleteDriver = async (req, res) => {
     const { id } = req.params;
 
     const driver = await prisma.driver.findFirst({
-      where: { id, fleet_owner_id: fleetOwnerId },
-      include: { assignments: true }
+      where: { id, fleet_owner_id: fleetOwnerId, is_deleted: false },
+      include: {
+        assignments: {
+          include: { booking: { select: { status: true } } }
+        }
+      }
     });
 
     if (!driver) throw new Error('Driver not found');
 
-    const activeAssignment = driver.assignments.find(a => ['DRIVER_ASSIGNED', 'DRIVER_EN_ROUTE', 'ARRIVED_PICKUP', 'LOADING', 'IN_TRANSIT'].includes(a.status));
-    if (activeAssignment) {
-      return res.status(400).json({ success: false, message: 'This driver cannot be deleted because an active booking is assigned.' });
+    const activeAssignment = driver.assignments.find(
+      a =>
+        ['ACTIVE', 'PENDING'].includes(a.status) &&
+        a.booking &&
+        !['COMPLETED', 'CANCELLED', 'REJECTED', 'CLOSED'].includes(a.booking.status)
+    );
+    if (driver.status === 'ON_TRIP' || activeAssignment) {
+      return res.status(400).json({ success: false, message: 'This driver cannot be deleted because an active trip/booking is currently assigned.' });
     }
 
+    const now = new Date();
     await prisma.$transaction(async (tx) => {
-      await tx.driver.delete({ where: { id: driver.id } });
-      await tx.user.delete({ where: { id: driver.user_id } });
+      await tx.driver.update({
+        where: { id: driver.id },
+        data: {
+          is_deleted: true,
+          deleted_at: now,
+          deleted_by: req.user?.id || null,
+          status: 'INACTIVE',
+          assigned_vehicle_id: null
+        }
+      });
+
+      await tx.user.update({
+        where: { id: driver.user_id },
+        data: {
+          is_deleted: true,
+          deleted_at: now,
+          deleted_by: req.user?.id || null,
+          status: 'DELETED'
+        }
+      });
     });
 
     res.status(200).json({ success: true, message: 'Driver deleted successfully' });
@@ -745,11 +774,25 @@ const acceptLoadOffer = async (req, res) => {
     if (driver.user?.status !== 'ACTIVE') return res.status(400).json({ success: false, message: 'Selected driver account is not active.' });
 
     const vehicle = await prisma.vehicle.findFirst({
-      where: { id: vehicleId, fleet_owner_id: fleetOwnerId }
+      where: { id: vehicleId, fleet_owner_id: fleetOwnerId, is_deleted: false },
+      include: {
+        assignments: {
+          where: {
+            status: { in: ['ACTIVE', 'PENDING'] },
+            booking: { status: { notIn: ['COMPLETED', 'CANCELLED', 'REJECTED', 'CLOSED'] } }
+          }
+        }
+      }
     });
     if (!vehicle) return res.status(400).json({ success: false, message: 'Selected vehicle does not belong to your fleet.' });
-    if (vehicle.status !== 'AVAILABLE') return res.status(400).json({ success: false, message: 'Selected vehicle is not available.' });
-    if (vehicle.capacity && vehicle.capacity < offer.booking.weight) {
+    const eligibleVehicleStatuses = ['AVAILABLE', 'ACTIVE', 'REGISTERED'];
+    if (vehicle.status && !eligibleVehicleStatuses.includes(vehicle.status.toUpperCase())) {
+      return res.status(400).json({ success: false, message: 'Selected vehicle is not available.' });
+    }
+    if (vehicle.assignments && vehicle.assignments.length > 0) {
+      return res.status(400).json({ success: false, message: 'Selected vehicle is currently assigned to an active trip.' });
+    }
+    if (!isCapacitySufficient(vehicle.capacity, offer.booking.weight)) {
       return res.status(400).json({ success: false, message: `Vehicle capacity (${vehicle.capacity}T) is insufficient for this booking (${offer.booking.weight}T).` });
     }
 
@@ -772,17 +815,29 @@ const acceptLoadOffer = async (req, res) => {
         data: { assigned_vehicle_id: vehicleId }
       });
 
-      // 4. Create a new LoadOffer for the specific driver to Accept/Reject
-      await tx.loadOffer.create({
-        data: {
+      // 4. Create a new LoadOffer for the specific driver to Accept/Reject (duplicate-safe)
+      const existingDriverOffer = await tx.loadOffer.findFirst({
+        where: {
           booking_id: offer.booking_id,
           fleet_owner_id: fleetOwnerId,
           driver_id: driverId,
           status: 'PENDING',
-          distance_km: offer.distance_km,
-          estimated_pickup_time: offer.estimated_pickup_time
+          id: { not: id }
         }
       });
+
+      if (!existingDriverOffer) {
+        await tx.loadOffer.create({
+          data: {
+            booking_id: offer.booking_id,
+            fleet_owner_id: fleetOwnerId,
+            driver_id: driverId,
+            status: 'PENDING',
+            distance_km: offer.distance_km,
+            estimated_pickup_time: offer.estimated_pickup_time
+          }
+        });
+      }
 
       // 5. Update booking status
       const b = await tx.booking.update({
@@ -800,6 +855,14 @@ const acceptLoadOffer = async (req, res) => {
       });
 
       return b;
+    });
+
+    await createInAppNotification({
+      recipientId: driver.user?.id,
+      recipientEmail: driver.user?.email,
+      recipientPhone: driver.user?.phone,
+      title: `New Load Offer — ${offer.booking?.cargo_name || 'Cargo Shipment'}`,
+      content: `Your Fleet Owner assigned you a load from ${offer.booking?.pickup_address} to ${offer.booking?.delivery_address}. Open Load Offers to accept.`
     });
 
     const io = req.app ? req.app.get('io') : null;
@@ -854,6 +917,17 @@ const updateProfile = async (req, res) => {
       where: { id: fleetOwnerId }
     });
 
+    let resolvedLat = location_lat !== undefined && location_lat !== null && location_lat !== '' ? parseFloat(location_lat) : undefined;
+    let resolvedLng = location_lng !== undefined && location_lng !== null && location_lng !== '' ? parseFloat(location_lng) : undefined;
+
+    if (address && (resolvedLat === undefined || resolvedLng === undefined)) {
+      const geocoded = await geocodeAddress(address);
+      if (geocoded) {
+        resolvedLat = geocoded.lat;
+        resolvedLng = geocoded.lng;
+      }
+    }
+
     await prisma.$transaction(async (tx) => {
       await tx.user.update({
         where: { id: fleetOwner.user_id },
@@ -871,8 +945,8 @@ const updateProfile = async (req, res) => {
           company_name: company_name !== undefined ? company_name : undefined,
           vat_number: tax_number !== undefined ? tax_number : undefined,
           address: address !== undefined ? address : undefined,
-          location_lat: location_lat !== undefined ? location_lat : undefined,
-          location_lng: location_lng !== undefined ? location_lng : undefined,
+          location_lat: resolvedLat !== undefined ? resolvedLat : undefined,
+          location_lng: resolvedLng !== undefined ? resolvedLng : undefined,
         }
       });
     });
@@ -921,8 +995,12 @@ const rejectLoadOffer = async (req, res) => {
       });
     });
 
-    // 3. Trigger fallback matching
-    fallbackMatching(offer.booking_id, [offer.driver_id]);
+    // 3. Trigger fallback matching (excluding this rejecting Fleet Owner and driver)
+    const io = req.app ? req.app.get('io') : null;
+    fallbackMatching(offer.booking_id, {
+      rejectedDriverId: offer.driver_id,
+      rejectedFleetOwnerId: fleetOwnerId
+    }, io);
 
     res.status(200).json({ success: true, message: 'Offer rejected successfully' });
   } catch (error) {

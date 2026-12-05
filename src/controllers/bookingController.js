@@ -1,4 +1,4 @@
-const { recommendVehicles } = require('../services/pricingService');
+const { recommendVehicles, getDynamicPricingConfig, round2 } = require('../services/pricingService');
 const { createBooking: createBookingService } = require('../services/bookingService');
 
 const { prisma } = require('../config/db');
@@ -34,6 +34,50 @@ const getActiveVehicleCategories = async (req, res, next) => {
 };
 
 /**
+ * POST /api/v1/bookings/vehicle-categories
+ * Add vehicle category (Fleet Owners / Transporters / Public creation)
+ */
+const addVehicleCategory = async (req, res, next) => {
+  try {
+    const { name, description, base_price_per_km, capacity_tons } = req.body;
+    if (!name || !name.trim()) {
+      return res.status(400).json({ success: false, message: 'Category name is required.' });
+    }
+    const cleanName = name.trim();
+    let existing = await prisma.vehicleCategory.findFirst({
+      where: { name: cleanName, is_deleted: false }
+    });
+    if (existing) {
+      if (!existing.is_active) {
+        existing = await prisma.vehicleCategory.update({
+          where: { id: existing.id },
+          data: { is_active: true }
+        });
+        return res.status(200).json({ success: true, message: 'Vehicle category reactivated successfully.', data: existing });
+      }
+      return res.status(200).json({ success: true, message: 'Vehicle category already exists.', data: existing });
+    }
+
+    const rate = Number(base_price_per_km) || 15.0;
+    const capacity = Number(capacity_tons) || 1.0;
+
+    const newCategory = await prisma.vehicleCategory.create({
+      data: {
+        name: cleanName,
+        description: description || 'Added by Fleet Owner',
+        base_price_per_km: rate,
+        capacity_tons: capacity,
+        is_active: true
+      }
+    });
+
+    res.status(201).json({ success: true, message: 'Vehicle category created successfully.', data: newCategory });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
  * Handles generating a quote recommendation (Step 4 of Booking Wizard)
  */
 const getQuoteRecommendations = async (req, res, next) => {
@@ -44,8 +88,21 @@ const getQuoteRecommendations = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Distance is required.' });
     }
 
+    const dynamicConfig = await getDynamicPricingConfig();
+    const ratesConfig = {
+      vehicleRates: {
+        'Light Duty': { base_price_per_km: dynamicConfig.RATE_LIGHT_DUTY },
+        'Medium Duty': { base_price_per_km: dynamicConfig.RATE_MEDIUM_DUTY },
+        'Heavy Duty': { base_price_per_km: dynamicConfig.RATE_HEAVY_DUTY },
+        'Refrigerated': { base_price_per_km: dynamicConfig.RATE_REFRIGERATED },
+      },
+      fuelPct: dynamicConfig.RATE_FUEL_SURCHARGE_PCT,
+      tollRate: dynamicConfig.RATE_TOLL_PER_100KM,
+      vatPct: dynamicConfig.RATE_VAT_PCT,
+    };
+
     const validWeightKg = weightKg ? Number(weightKg) : 1000;
-    const options = recommendVehicles(Number(distanceKm), validWeightKg, requirements || []);
+    const options = recommendVehicles(Number(distanceKm), validWeightKg, requirements || [], ratesConfig);
 
     res.status(200).json({
       success: true,
@@ -156,13 +213,24 @@ const getBookingDetails = async (req, res, next) => {
     // Auto-synthesize invoice from quote if missing in DB
     if ((!booking.invoices || booking.invoices.length === 0) && booking.quotes && booking.quotes.length > 0) {
       const q = booking.quotes[0];
-      const amt = Number(q.grand_total) || (Number(q.distance_cost || 0) + Number(q.platform_fee || 0) + Number(q.tax || 0) + Number(q.surcharge || 0)) || 98.80;
+      const fallbackSum = round2(
+        Number(q.distance_cost || q.vehicle_rate || 0) +
+        Number(q.fuel_charges || 0) +
+        Number(q.hazard_charge || 0) +
+        Number(q.weight_charges || 0) +
+        Number(q.insurance_charges || 0) +
+        Number(q.platform_fee || 0) +
+        Number(q.tax || 0)
+      );
+      const amt = Number(q.grand_total) || fallbackSum || 98.80;
+      const taxAmt = q.tax !== undefined && q.tax !== null ? round2(Number(q.tax)) : round2(amt - amt / 1.15);
+      const subAmt = round2(amt - taxAmt);
       booking.invoices = [{
         id: `inv-${booking.id.slice(0, 8)}`,
         booking_id: booking.id,
         total_amount: amt,
-        subtotal: amt * 0.85,
-        tax_amount: amt * 0.15,
+        subtotal: subAmt,
+        tax_amount: taxAmt,
         status: 'PENDING'
       }];
     }
@@ -213,39 +281,47 @@ const updateBookingStatus = async (req, res, next) => {
             data: { status: 'ACCEPTED' }
           });
 
-          // Generate BookingSettlement
-          const pricingConfig = await tx.pricingConfig.findFirst();
-          const fleetPct = pricingConfig?.fleet_payout_pct ? Number(pricingConfig.fleet_payout_pct) : 70;
-          const driverPct = pricingConfig?.driver_payout_pct ? Number(pricingConfig.driver_payout_pct) : 20;
-          
-          const baseEarnings = Number(acceptedQuote.grand_total) - Number(acceptedQuote.platform_fee) - Number(acceptedQuote.tax) - Number(acceptedQuote.broker_fee);
-          const validBaseEarnings = Math.max(0, baseEarnings);
-          const fleetOwnerExpectedEarnings = validBaseEarnings * (fleetPct / 100);
-          const driverExpectedEarnings = validBaseEarnings * (driverPct / 100);
+          // Generate BookingSettlement using dynamic payout allocation percentages
+          const dynamicPricing = await getDynamicPricingConfig();
+          const platformPct = dynamicPricing.PLATFORM_FEE_PCT ?? 10;
+          const fleetPct = dynamicPricing.FLEET_PAYOUT_PCT ?? 70;
+          const driverPct = dynamicPricing.DRIVER_PAYOUT_PCT ?? 20;
+
+          const quoteTotal = round2(Number(acceptedQuote.grand_total));
+          const quoteTax = round2(Number(acceptedQuote.tax || 0));
+          const quoteBrokerFee = round2(Number(acceptedQuote.broker_fee || 0));
+          const netFreightPool = round2(Math.max(0, quoteTotal - quoteTax - quoteBrokerFee));
+          const settlementPlatformFee = Number(acceptedQuote.platform_fee) > 0
+            ? round2(Number(acceptedQuote.platform_fee))
+            : round2(netFreightPool * (platformPct / 100));
+          const fleetOwnerExpectedEarnings = round2(netFreightPool * (fleetPct / 100));
+          const driverExpectedEarnings = round2(netFreightPool * (driverPct / 100));
 
           await tx.bookingSettlement.upsert({
             where: { booking_id: id },
             update: {
-              customerPaymentAmount: acceptedQuote.grand_total,
-              platformFee: acceptedQuote.platform_fee,
+              customerPaymentAmount: quoteTotal,
+              platformFee: settlementPlatformFee,
               fleetOwnerExpectedEarnings,
               driverExpectedEarnings
             },
             create: {
               booking_id: id,
-              customerPaymentAmount: acceptedQuote.grand_total,
-              platformFee: acceptedQuote.platform_fee,
+              customerPaymentAmount: quoteTotal,
+              platformFee: settlementPlatformFee,
               fleetOwnerExpectedEarnings,
               driverExpectedEarnings
             }
           });
 
           // Upsert Invoice for Payment Checkout
-          const totalAmt = Number(acceptedQuote.grand_total) || 98.80;
+          const totalAmt = quoteTotal || 98.80;
           const invNo = `INV-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
           const custId = booking.customer_id || 'guest';
-          const subTotalAmt = Number((totalAmt / 1.15).toFixed(2));
-          const taxTotalAmt = Number((totalAmt - subTotalAmt).toFixed(2));
+          const taxTotalAmt = acceptedQuote.tax !== undefined && acceptedQuote.tax !== null
+            ? quoteTax
+            : round2(totalAmt - totalAmt / 1.15);
+          const subTotalAmt = round2(totalAmt - taxTotalAmt);
 
           const existingInv = await tx.invoice.findFirst({ where: { booking_id: id } });
           if (existingInv) {
@@ -598,6 +674,7 @@ const cancelBooking = async (req, res, next) => {
 
 module.exports = {
   getActiveVehicleCategories,
+  addVehicleCategory,
   getQuoteRecommendations,
   createBooking,
   getCustomerBookingsHistory,

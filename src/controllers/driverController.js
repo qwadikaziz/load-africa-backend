@@ -1082,7 +1082,8 @@ const getPendingOffers = async (req, res) => {
         status: 'PENDING',
         booking: { 
           is_deleted: false,
-          status: { in: ['TRANSPORTER_ASSIGNMENT', 'DRIVER_SEARCHING', 'DRIVER_OFFER_SENT', 'PAYMENT_RECEIVED'] }
+          // Only show offers explicitly sent to this Driver (after Fleet Owner acceptance)
+          status: { in: ['DRIVER_OFFER_SENT', 'DRIVER_SEARCHING'] }
         }
       },
       include: {
@@ -1112,12 +1113,27 @@ const acceptOffer = async (req, res) => {
     const driverId = await getDriverId(req);
 
     const offer = await prisma.loadOffer.findFirst({
-      where: { id: offerId, driver_id: driverId, status: 'PENDING', booking: { is_deleted: false } },
+      where: {
+        id: offerId,
+        driver_id: driverId,
+        status: 'PENDING',
+        booking: {
+          is_deleted: false,
+          status: { in: ['DRIVER_OFFER_SENT', 'DRIVER_SEARCHING'] }
+        }
+      },
       include: { booking: true }
     });
 
     if (!offer) {
       return res.status(404).json({ success: false, message: 'Offer not found or already processed' });
+    }
+
+    const existingActiveBookingAssignment = await prisma.bookingAssignment.findFirst({
+      where: { booking_id: offer.booking_id, status: 'ACTIVE' }
+    });
+    if (existingActiveBookingAssignment) {
+      return res.status(400).json({ success: false, message: 'This booking already has an active driver assignment.' });
     }
 
     const driverCheck = await prisma.driver.findUnique({
