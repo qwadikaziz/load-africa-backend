@@ -51,7 +51,7 @@ const createBooking = async (req, res, next) => {
 
     if (lat1 && lon1 && lat2 && lon2) {
       try {
-        const url = `https://router.project-osrm.org/route/v1/driving/${lon1},${lat1};${lon2},${lat2}?overview=full&geometries=geojson`;
+        const url = `https://router.project-osrm.org/route/v1/driving/${lon1},${lat1};${lon2},${lat2}?overview=simplified&geometries=geojson`;
         const response = await fetch(url);
         const data = await response.json();
         if (data && data.routes && data.routes.length > 0) {
@@ -59,8 +59,18 @@ const createBooking = async (req, res, next) => {
           distanceKm = parseFloat((route.distance / 1000).toFixed(2));
           durationMins = parseFloat((route.duration / 60).toFixed(1));
 
-          const coords = route.geometry.coordinates.map(coord => [coord[1], coord[0]]);
+          let coords = route.geometry.coordinates.map(coord => [coord[1], coord[0]]);
           routePolylineStr = JSON.stringify(coords);
+
+          // Ensure polyline fits comfortably within MySQL TEXT (65,535 bytes)
+          if (routePolylineStr.length > 60000 && coords.length > 2) {
+            const step = Math.ceil(routePolylineStr.length / 55000);
+            const sampled = coords.filter((_, idx) => idx === 0 || idx === coords.length - 1 || idx % step === 0);
+            routePolylineStr = JSON.stringify(sampled);
+            if (routePolylineStr.length > 65000) {
+              routePolylineStr = JSON.stringify([coords[0], coords[coords.length - 1]]);
+            }
+          }
         }
       } catch (err) {
         console.error('Backend OSRM Route Calculation Error:', err.message);
