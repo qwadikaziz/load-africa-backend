@@ -2,7 +2,8 @@ const { registerUser, registerDriver, loginUser } = require('../services/authSer
 const { z } = require('zod');
 const bcrypt = require('bcrypt');
 const { prisma } = require('../config/db');
-const { generateToken } = require('../utils/jwt');
+const { generateToken, verifyToken } = require('../utils/jwt');
+const jwt = require('jsonwebtoken');
 
 const registerSchema = z.object({
   email: z.string().email(),
@@ -388,6 +389,70 @@ const changeCredentials = async (req, res) => {
   }
 };
 
+const forgotPassword = async (req, res) => {
+  try {
+    const email = (req.body?.email || '').trim().toLowerCase();
+    if (!email) {
+      return res.status(400).json({ success: false, message: 'Email address is required.' });
+    }
+
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user || user.is_deleted) {
+      return res.status(404).json({ success: false, message: 'No account found with this email address.' });
+    }
+
+    const resetToken = jwt.sign(
+      { id: user.id, purpose: 'password_reset' },
+      process.env.JWT_SECRET || 'supersecret_fallback_key',
+      { expiresIn: '15m' }
+    );
+
+    res.status(200).json({
+      success: true,
+      message: 'Password reset verified. You can now set a new password.',
+      data: { resetToken }
+    });
+  } catch (error) {
+    res.status(400).json({ success: false, message: error.message || 'Failed to process forgot password request.' });
+  }
+};
+
+const resetPassword = async (req, res) => {
+  try {
+    const { token, newPassword } = req.body || {};
+    if (!token) {
+      return res.status(400).json({ success: false, message: 'Reset token is required.' });
+    }
+    if (!newPassword || String(newPassword).length < 6) {
+      return res.status(400).json({ success: false, message: 'New password must be at least 6 characters.' });
+    }
+
+    let decoded;
+    try {
+      decoded = verifyToken(token);
+    } catch (e) {
+      return res.status(400).json({ success: false, message: 'Reset session expired. Please try again.' });
+    }
+
+    if (!decoded?.id || decoded.purpose !== 'password_reset') {
+      return res.status(400).json({ success: false, message: 'Invalid reset token.' });
+    }
+
+    const hashedPassword = await bcrypt.hash(String(newPassword), 10);
+    await prisma.user.update({
+      where: { id: decoded.id },
+      data: { password: hashedPassword }
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Password updated successfully. You can now sign in with your new password.'
+    });
+  } catch (error) {
+    res.status(400).json({ success: false, message: error.message || 'Failed to reset password.' });
+  }
+};
+
 module.exports = { 
   register, 
   registerDriver: registerDriverController, 
@@ -395,5 +460,7 @@ module.exports = {
   getMe, 
   getApprovedFleetOwnersPublic, 
   updateProfile,
-  changeCredentials
+  changeCredentials,
+  forgotPassword,
+  resetPassword
 };
